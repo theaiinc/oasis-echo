@@ -909,6 +909,30 @@ async function main(): Promise<void> {
       return;
     }
 
+    // The owner's voice: GET status, POST /owner-voice/enroll adds the last utterance heard on
+    // /audio (the caller knows it was the owner), DELETE forgets it. Kept on this machine only.
+    if (url.pathname === '/owner-voice' || url.pathname === '/owner-voice/enroll') {
+      const stt = sharedStt; // created with the first /audio connection
+      if (!(stt instanceof FunasrStreamingStt)) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'owner voice needs the funasr speech backend' }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/owner-voice/enroll') {
+        const out = await stt.enrollLastAsOwner();
+        res.writeHead(out.ok ? 200 : 409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+        return;
+      } else if (req.method === 'DELETE' && url.pathname === '/owner-voice') {
+        await stt.clearOwnerVoice();
+      } else if (req.method !== 'GET') {
+        res.writeHead(405).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(await stt.ownerVoiceStatus()));
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/speech-clip') {
       if (cfg.ttsBackend !== 'kokoro' || !kokoroInstance) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -1912,17 +1936,25 @@ async function main(): Promise<void> {
           const finalText = await stt.transcribeAll();
           const speakerMatch =
             stt instanceof FunasrStreamingStt ? stt.getLastSpeakerMatch() : null;
+          const ownerVoice =
+            stt instanceof FunasrStreamingStt ? stt.getLastOwnerVoice() : null;
           emit({
             type: 'stt.final',
             text: finalText,
             speculationId: sessionSpeculationId,
             utteranceId: endingUtteranceId,
             atMs: Date.now(),
-            ...(speakerMatch !== null
+            ...(speakerMatch !== null || ownerVoice !== null
               ? {
                   speakerVerification: {
-                    echoMatchScore: speakerMatch,
-                    referenceSource: 'kokoro-tts',
+                    ...(speakerMatch !== null ? { echoMatchScore: speakerMatch, referenceSource: 'kokoro-tts' } : {}),
+                    // How closely this matches the owner's enrolled voice (owner-voice endpoints).
+                    ...(ownerVoice !== null
+                      ? {
+                          ownerReferences: ownerVoice.references,
+                          ...(typeof ownerVoice.score === 'number' ? { ownerMatchScore: ownerVoice.score } : {}),
+                        }
+                      : {}),
                   },
                 }
               : {}),

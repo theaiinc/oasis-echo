@@ -43,6 +43,9 @@ type BridgeResponse =
  * One instance per active session / WebSocket connection. Not thread-
  * safe — caller serializes feed() / partial() calls.
  */
+/** An utterance against the owner's voice: a match score, or the result of enrolling it. */
+export type OwnerVoiceResult = { score?: number; references: number };
+
 export class FunasrStreamingStt {
   private readonly maxBufferSamples: number;
   private readonly partialEveryMs: number;
@@ -197,7 +200,45 @@ export class FunasrStreamingStt {
     const text = await this.runInference(this.buffer, 'finalize');
     this.lastPartialText = text;
     this.lastSpeakerMatch = await this.compareCurrentSpeaker();
+    this.lastOwnerVoice = await this.ownerVoiceForUtterance();
     return this.joinCommitted(text);
+  }
+
+  // ------------------------------------------------------------------
+  // The owner's voice: a few enrolled sentences; each utterance is scored against them.
+  // ------------------------------------------------------------------
+
+  private lastOwnerVoice: OwnerVoiceResult | null = null;
+
+  /** Adds the last finalized utterance to the owner's voice; returns how many sentences it has. */
+  async enrollLastAsOwner(): Promise<{ ok: boolean; references: number }> {
+    const r = await this.sendCommand({ type: 'speaker', op: 'owner-enroll-last' });
+    return { ok: r.type === 'speaker' && r.ok === true, references: r.type === 'speaker' && typeof r.references === 'number' ? r.references : 0 };
+  }
+
+  async ownerVoiceStatus(): Promise<{ references: number }> {
+    const r = await this.sendCommand({ type: 'speaker', op: 'owner-status' }).catch(() => null);
+    return { references: r?.type === 'speaker' && typeof r.references === 'number' ? r.references : 0 };
+  }
+
+  async clearOwnerVoice(): Promise<void> {
+    await this.sendCommand({ type: 'speaker', op: 'owner-clear' });
+  }
+
+  /** The last finalized utterance against the owner's voice. */
+  getLastOwnerVoice(): OwnerVoiceResult | null {
+    return this.lastOwnerVoice;
+  }
+
+  private async ownerVoiceForUtterance(): Promise<OwnerVoiceResult | null> {
+    try {
+      const r = await this.sendCommand({ type: 'speaker', op: 'owner-compare' });
+      if (r.type !== 'speaker') return null;
+      const references = typeof r.references === 'number' ? r.references : 0;
+      return r.ok === true && typeof r.score === 'number' ? { score: r.score, references } : { references };
+    } catch {
+      return null;
+    }
   }
 
   /** Enroll Echo playback PCM as a recent speaker reference. */
@@ -222,6 +263,7 @@ export class FunasrStreamingStt {
 
   /** Drop the rolling buffer — start fresh for a new utterance. */
   reset(): void {
+    this.lastOwnerVoice = null;
     this.buffer = new Float32Array(0);
     this.pendingDrop = new Float32Array(0);
     this.lastPartialAt = 0;

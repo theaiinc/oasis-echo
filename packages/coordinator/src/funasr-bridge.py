@@ -17,6 +17,9 @@ Protocol (line-delimited JSON on stdin/stdout, one command per line):
   {"type":"reset"}     {"type":"ack"}
   {"type":"speaker","op":"enroll","samples":"<b64>","sampleRate":24000}
                         {"type":"speaker","op":"compare"}
+  {"type":"speaker","op":"owner-compare"}      scores the utterance against the owner's voice (and keeps its embedding)
+  {"type":"speaker","op":"owner-enroll-last"}  adds the last compared utterance to the owner's voice
+  {"type":"speaker","op":"owner-clear"} / {"type":"speaker","op":"owner-status"}
 
 Design notes:
   - The bridge is stateless between inference calls: each `feed`
@@ -44,6 +47,11 @@ SPEAKER_MODEL_ID = os.environ.get(
     "iic/speech_campplus_sv_zh-cn_16k-common",
 )
 SENSEVOICE_TAG_RE = re.compile(r"<\|[^|]+\|>")
+# The owner's voice (CAM++ embeddings of a few enrolled sentences), kept on this machine only.
+OWNER_VOICE_PATH = os.path.expanduser(
+    os.environ.get("OASIS_OWNER_VOICE_PATH", "~/.oasis-echo/owner-voice.npy")
+)
+OWNER_VOICE_MAX = 20
 
 # ASR backend selection.
 #   "auto" (default)  -- detect the buffer's language with a small generic
@@ -94,6 +102,49 @@ class FunasrBridge:
         self._detected_language: str | None = None
         self.speaker_model = None  # type: ignore[assignment]
         self._speaker_references: list[np.ndarray] = []
+        self._owner_references: list[np.ndarray] = self._load_owner_voice()
+        self._last_embedding: np.ndarray | None = None
+
+    def _load_owner_voice(self) -> list[np.ndarray]:
+        try:
+            bank = np.load(OWNER_VOICE_PATH)
+            return [row.astype(np.float32) for row in bank.reshape(len(bank), -1)]
+        except (OSError, ValueError):
+            return []
+
+    def _save_owner_voice(self) -> None:
+        os.makedirs(os.path.dirname(OWNER_VOICE_PATH), exist_ok=True)
+        if self._owner_references:
+            np.save(OWNER_VOICE_PATH, np.stack(self._owner_references))
+        elif os.path.exists(OWNER_VOICE_PATH):
+            os.remove(OWNER_VOICE_PATH)
+
+    def _owner_op(self, op: str) -> dict:
+        """The owner's voice: enroll or score the last utterance (the buffer before reset)."""
+        if op == "owner-status":
+            return {"type": "speaker", "ok": True, "operation": op, "references": len(self._owner_references)}
+        if op == "owner-clear":
+            self._owner_references = []
+            self._save_owner_voice()
+            return {"type": "speaker", "ok": True, "operation": op, "references": 0}
+        if op == "owner-enroll-last":
+            # The caller decides it was really the owner speaking (it had words, enrollment was on).
+            if self._last_embedding is None:
+                return {"type": "speaker", "ok": False, "operation": op, "reason": "no utterance", "references": len(self._owner_references)}
+            self._owner_references = (self._owner_references + [self._last_embedding])[-OWNER_VOICE_MAX:]
+            self._last_embedding = None
+            self._save_owner_voice()
+            return {"type": "speaker", "ok": True, "operation": op, "references": len(self._owner_references)}
+        embedding = self._speaker_embedding(self._buffer)
+        self._last_embedding = embedding
+        if embedding is None:
+            return {"type": "speaker", "ok": False, "operation": op, "reason": "no embedding", "references": len(self._owner_references)}
+        if not self._owner_references:
+            return {"type": "speaker", "ok": False, "operation": op, "reason": "no owner voice", "references": 0}
+        # Mean of the three closest enrolled sentences: steadier than the single best match.
+        scores = sorted((float(np.dot(embedding, ref)) for ref in self._owner_references), reverse=True)
+        top = scores[:3]
+        return {"type": "speaker", "ok": True, "operation": op, "score": sum(top) / len(top), "references": len(scores)}
 
     # ------------------------------------------------------------------
     # Model loading
@@ -187,6 +238,8 @@ class FunasrBridge:
     def cmd_speaker(self, op: str, samples_b64: str = "", sample_rate: int = SAMPLE_RATE) -> dict:
         """Enroll or compare a voice embedding without affecting ASR state."""
         try:
+            if op.startswith("owner-"):
+                return self._owner_op(op)
             if op == "enroll":
                 samples = self._decode_samples(samples_b64, sample_rate)
                 embedding = self._speaker_embedding(samples)
