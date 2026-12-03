@@ -30,3 +30,5 @@ experiments/wakeword/recordings
 !experiments/wakeword/models/*_eval.json
 !experiments/wakeword/models/arion.onnx
 !experiments/wakeword/models/arion_any.onnx
+!experiments/wakeword/models/hey_maya.onnx
+!experiments/wakeword/models/README_hey_maya_wakeword.md
