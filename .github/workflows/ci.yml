@@ -18,6 +18,10 @@ jobs:
           # No setup-node cache: ~/.npm persists on the self-hosted runners and the
           # GitHub cache restore hangs there.
       - run: npm ci
+        env:
+          # On Linux onnxruntime-node (via kokoro-js) also fetches its CUDA build, which
+          # 404s; CI has no GPU, so skip it (the CPU runtime still installs).
+          npm_config_onnxruntime_node_install_cuda: skip
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
