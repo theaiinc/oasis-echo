@@ -7,13 +7,16 @@ on:
 
 jobs:
   test:
-    runs-on: macos-14
+    # GitHub retired the macos-14 image, and nothing here needs macOS (the Swift app
+    # builds in mac-build.yml), so run on the org's self-hosted Linux runners.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
+          # No setup-node cache: ~/.npm persists on the self-hosted runners and the
+          # GitHub cache restore hangs there.
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
