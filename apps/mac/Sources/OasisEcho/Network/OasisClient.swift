@@ -57,6 +57,27 @@ actor OasisClient {
         return try JSONDecoder().decode(TranscribeResponse.self, from: data)
     }
 
+    /// Transcribe one meeting segment (Float32, 16 kHz mono PCM) via
+    /// POST /stt/clip. Independent of the live /audio session.
+    func transcribeClip(_ pcm: Data) async throws -> String {
+        var req = URLRequest(url: baseURL.appending(path: "/stt/clip"))
+        req.httpMethod = "POST"
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        // Clips are sent one at a time, so this bounds a single inference
+        // (seconds normally), not a wait in a queue.
+        req.timeoutInterval = 45
+        req.httpBody = pcm
+        let (data, resp) = try await longSession.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw ServerError(status: 0, body: "no response")
+        }
+        if http.statusCode != 200 {
+            throw ServerError(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+        }
+        struct ClipResponse: Decodable { let text: String }
+        return try JSONDecoder().decode(ClipResponse.self, from: data).text
+    }
+
     func sendTurn(text: String, emotionLabel: String? = nil, emotionConfidence: Double? = nil) async throws {
         var req = URLRequest(url: baseURL.appending(path: "/turn"))
         req.httpMethod = "POST"

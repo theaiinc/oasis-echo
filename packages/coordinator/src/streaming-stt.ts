@@ -226,6 +226,19 @@ export class WhisperStreamingStt {
     return this.joinCommitted(text);
   }
 
+  /**
+   * Transcribe a standalone clip (Float32, 16 kHz mono) without touching
+   * the rolling buffer — used for meeting segments.
+   */
+  async transcribeClip(samples: Float32Array, signal?: AbortSignal): Promise<string> {
+    if (samples.length < 16_000 * 0.3) return '';
+    const pipe = await this.preload();
+    if (signal?.aborted) return '';
+    if (!pipe) throw new Error('streaming-stt not available');
+    // The live session's last partial is not a valid fallback for a clip.
+    return (await this.runOnce(pipe, samples, '')).trim();
+  }
+
   /** Drop the rolling buffer — start fresh for a new utterance. */
   reset(): void {
     this.buffer = new Float32Array(0);
@@ -267,7 +280,11 @@ export class WhisperStreamingStt {
     })();
   }
 
-  private async runOnce(pipe: AsrFn, samples: Float32Array): Promise<string> {
+  private async runOnce(
+    pipe: AsrFn,
+    samples: Float32Array,
+    fallback = this.lastPartialText,
+  ): Promise<string> {
     // English-only variants of Whisper (`*.en`) REJECT the `language` +
     // `task` options — the generation config is fixed. Multilingual
     // variants require them. Detect from the model id.
@@ -288,7 +305,7 @@ export class WhisperStreamingStt {
       return String(result?.text ?? '').trim();
     } catch (err) {
       this.logger?.warn('streaming-stt inference failed', { error: String(err) });
-      return this.lastPartialText;
+      return fallback;
     }
   }
 }

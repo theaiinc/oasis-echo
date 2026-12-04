@@ -153,6 +153,56 @@ export class OpenAIReasoner implements Reasoner {
       const decoder = new TextDecoder();
       const reader = res.body.getReader();
       let buf = '';
+      // Avalon's llama-cli path streams console output as content: short
+      // replies end with "[ Prompt: … t/s | Generation: … t/s ]" and
+      // "Exiting...", long prompts also open with the CLI banner and the
+      // echoed prompt. For local servers: sniff the opening — console
+      // banner means buffer everything and clean it at the end — and
+      // otherwise stream while holding back a short tail so the trailer
+      // can be cut before it reaches TTS.
+      const localFilter = shouldUseLocalConsoleFilter(this.baseUrl);
+      let head: string | null = localFilter ? '' : null;
+      let consoleEcho: string | null = null;
+      let tail = '';
+      const release = (text: string): { type: 'token'; text: string } | null => {
+        if (!text) return null;
+        outChars += text.length;
+        return { type: 'token', text: this.redactor.rehydrate(text, redactions) };
+      };
+      const emit = (text: string): { type: 'token'; text: string } | null => {
+        if (!localFilter) return release(text);
+        if (consoleEcho !== null) {
+          consoleEcho += text;
+          return null;
+        }
+        if (head !== null) {
+          head += text;
+          if (head.trim().length < CONSOLE_SNIFF_CHARS) return null;
+          text = head;
+          head = null;
+          if (looksLikeConsoleEcho(text)) {
+            consoleEcho = text;
+            return null;
+          }
+        }
+        tail += text;
+        if (tail.length <= CONSOLE_TRAILER_HOLD) return null;
+        const out = tail.slice(0, tail.length - CONSOLE_TRAILER_HOLD);
+        tail = tail.slice(out.length);
+        return release(out);
+      };
+      const drain = (): { type: 'token'; text: string } | null => {
+        let pending: string;
+        if (consoleEcho !== null) {
+          pending = stripLocalConsoleEcho(consoleEcho);
+        } else {
+          pending = stripConsoleTrailer((head ?? '') + tail);
+        }
+        consoleEcho = null;
+        head = null;
+        tail = '';
+        return release(pending);
+      };
 
       while (true) {
         const { value, done } = await reader.read();
@@ -168,6 +218,8 @@ export class OpenAIReasoner implements Reasoner {
           if (!line.startsWith('data:')) continue;
           const payload = line.slice(5).trim();
           if (payload === '[DONE]') {
+            const rest = drain();
+            if (rest) yield rest;
             this.breaker.recordSuccess();
             yield { type: 'done', stopReason: stopReason ?? 'stop', inputTokens, outputTokens: outputTokens || Math.ceil(outChars / 4) };
             return;
@@ -189,8 +241,8 @@ export class OpenAIReasoner implements Reasoner {
           }
           const delta = choice?.delta?.content ?? '';
           if (delta) {
-            outChars += delta.length;
-            yield { type: 'token', text: this.redactor.rehydrate(delta, redactions) };
+            const token = emit(delta);
+            if (token) yield token;
           }
           if (choice?.finish_reason) stopReason = choice.finish_reason;
           if (parsed.usage) {
@@ -200,6 +252,8 @@ export class OpenAIReasoner implements Reasoner {
         }
       }
 
+      const rest = drain();
+      if (rest) yield rest;
       this.breaker.recordSuccess();
       yield {
         type: 'done',
@@ -317,7 +371,24 @@ function shouldUseLocalConsoleFilter(baseUrl: string): boolean {
   }
 }
 
-function stripLocalConsoleEcho(raw: string): string {
+/** Characters of a local stream to inspect before deciding it's console echo. */
+const CONSOLE_SNIFF_CHARS = 24;
+/** Longer than llama-cli's stats + "Exiting..." trailer (~60 chars). */
+const CONSOLE_TRAILER_HOLD = 96;
+
+/** Drop llama-cli's trailing "[ Prompt: … | Generation: … ]" / "Exiting...". */
+export function stripConsoleTrailer(text: string): string {
+  return text
+    .replace(/\s*Exiting\.\.\.\s*$/i, '')
+    .replace(/\s*\[?\s*(?:Prompt:\s*)?[\d.]+\s*t\/s\s*\|\s*Generation:\s*[\d.]+\s*t\/s\s*\]?\s*$/i, '')
+    .replace(/\s+$/, '');
+}
+
+function looksLikeConsoleEcho(opening: string): boolean {
+  return /^\s*loading model/i.test(opening) || /^\s*[▄█▀]/.test(opening);
+}
+
+export function stripLocalConsoleEcho(raw: string): string {
   let text = raw
     .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
@@ -337,6 +408,7 @@ function stripLocalConsoleEcho(raw: string): string {
     .replace(/^\s*(?:>?\s*assistant\s*:)?\s*/i, '')
     .replace(/^\s*assistant\s*/i, '')
     .trim();
+  text = stripConsoleTrailer(text);
 
   return text;
 }

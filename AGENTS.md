@@ -17,6 +17,12 @@
 - After a rebuild, `AXIsProcessTrusted()` returns `false` even if the toggle appears ON in System Settings.
 - The fix: `tccutil reset Accessibility` on the terminal, re-launch the app, and re-grant the permission.
 
+### Single instance
+
+- Aha (2026-09-30): after a crash/reboot the Mac came back with FOUR OasisEcho processes — the app plus three copies of a bare debug binary that Terminal.app re-executed when restoring windows that had been running it. They were a stale Aug 24 binary at the legacy `.build/arm64-apple-macosx/debug/OasisEcho` path (SwiftPM now builds to `.build/out/Products/…`; `.build/debug` is a symlink there), so it never picked up fixes. An earlier "fix" only killed a zombie process; nothing prevented duplicates.
+- `SingleInstanceLock` now takes an `flock` on `~/Library/Application Support/OasisEcho/instance.lock` at the top of `applicationDidFinishLaunching`; a second instance (bundle or bare binary) exits before touching mic/hotkeys/server. The kernel releases the lock on crash, so it can't go stale.
+- Launching the bare binary from a non-Terminal shell SIGABRTs in TCC (no Info.plist usage strings) — test duplicates with `open -n OasisEcho.app`.
+
 ### Auto-paste
 
 - Paster.swift tries these paths in order:
@@ -50,6 +56,7 @@
 
 - `FnKeyMonitor` owns a `CGEventTap` for `.flagsChanged` because Fn is a modifier and cannot be bound by KeyboardShortcuts.
 - macOS can disable event taps mid-session (`tapDisabledByTimeout` / `tapDisabledByUserInput`); re-enable the tap and synthesize a release if Fn was down so push-to-talk state does not get stuck.
+- Aha (2026-10-15): after a meeting the orb stayed in `.listening` (red recording dot) forever — push-to-talk ends ONLY on a key-up, and that key-up can be lost (Secure Event Input from a browser/call app, tap disabled mid-press, Carbon dropping the release). `KeyReleaseWatchdog` now polls HID key state while Fn or the push-to-talk shortcut is held and synthesizes the release once the key has been seen down and then reads up twice. It stays inert if HID never reports the key down, so it can't cut captures short.
 - Fn still requires Accessibility trust, and System Settings → Keyboard → "Press 🌐 key to" should be "Do Nothing" if macOS consumes the key.
 - Fn+Space brainstorming: Fn starts push-to-talk; pressing Space while Fn is held toggles a capture into brainstorming mode, so releasing Fn keeps recording. A second Fn+Space commits the capture. Space key repeats are ignored.
 - The Fn event tap must use `.defaultTap` and consume Fn+Space key-down events; `.listenOnly` detects the gesture but leaks Space into the focused chat/editor.
@@ -153,3 +160,70 @@ Commands (JSON lines to stdin):
 - Meeting microphone buffers are also written to local CAF files under
   `~/Library/Application Support/OasisEcho/Meetings/`; transcript recovery and
   raw audio recovery are separate so a server failure does not lose either.
+- Aha (2026-09-29): meetings used to stream the whole meeting into the server's
+  single shared `/audio` rolling buffer as ONE utterance — the transcript only
+  arrived as a single final on Stop, and any Transcribe/Echo hotkey mid-meeting
+  sent `start` → `stt.reset()` on that shared STT and wiped it. Meetings now
+  VAD-segment each channel client-side (`SpeechSegmenter`) and POST each
+  utterance to `/stt/clip` (`transcribeClip`, never touches the rolling buffer).
+  `FunasrStreamingStt.runInference` is now serialized: `feed` + `partial`/
+  `finalize` are two bridge commands on one stateful buffer, so concurrent
+  callers (partial loop, head commits, clips) could transcribe each other's audio.
+- Meeting mode captures the call's audio ("Others") via a Core Audio process tap
+  (`SystemAudioCapture`, macOS 14.2+, `NSAudioCaptureUsageDescription`) next to
+  the mic ("You"; "Speaker" when there's no call channel). A denied System Audio
+  Recording grant yields SILENCE, not an error — the meeting window shows
+  `.listening` until the first call-audio segment transcribes. Like other TCC
+  grants, ad-hoc rebuilds can invalidate it. Call audio is saved as
+  `meeting-<ts>.call.caf`. `MeetingEchoFilter` drops mic segments that re-hear
+  call audio when the user is on speakers.
+- Aha (2026-09-30): first live meeting "froze" and was lost. (1) All clips were
+  POSTed at once; under swap pressure they waited in the server's serialized
+  FunASR queue past the client timeout, the client retried, and the server kept
+  running abandoned requests — a backlog that never drained, while `stop()`
+  awaited every clip with no UI change. Now: one clip in flight at a time (45s
+  timeout), the server skips clips whose HTTP client disconnected, partials are
+  skipped while the bridge is busy, and Stop shows "Finishing transcription (N
+  left)" with a 60s cap. (2) Quitting the app mid-meeting called
+  `MeetingController.cancel()`, which DELETES the CAF recordings and the draft —
+  so did the failed view's "Retry" and loading a history item. Those now use
+  `suspend()` / `retryNotes()`; only the explicit Discard may call `cancel()`,
+  and even that no longer deletes audio — the app never deletes recordings
+  (a discarded meeting shows up under History › Unsaved recordings). The Sep 29
+  recording was lost the same way: `cancel()` deleted `currentAudioURL` even for
+  an already-COMPLETED meeting, so any quit after a meeting deleted its audio.
+  Check a meeting isn't in progress before relaunching the app during dev.
+  (3) The first meeting's call-audio tap delivered zero buffers — the TCC prompt
+  appeared after the tap was created. A watchdog now rebuilds the tap once after
+  6s without buffers, then reports the permission problem.
+- `MeetingDetector` polls Core Audio's process list (`kAudioProcessPropertyIsRunningInput`,
+  macOS 14+) and shows the meeting toast when a call app or browser holds the mic
+  for ~4s. Previously the only trigger was a >30s push-to-talk capture, so a
+  Meet/Zoom call never prompted.
+- Aha (2026-09-30): "notes always fail" had three stacked causes. (1) Avalon's
+  long-running `avalon-backend` sidecar (spawns `llama-cli`; survives quitting the
+  Avalon app) lost its Metal compiler connection — every model failed with
+  `Unable to reach MTLCompilerService`. Fix: kill the `avalon-backend` AND
+  `avalon-gateway` sidecars, reopen Avalon. (2) Both Gemma GGUFs on disk
+  (`gemma-4-E4B-it-Q4_K_M`, `gemma-4-E2B-it-qat-UD-Q4_K_XL`) are TRUNCATED
+  ("data is not within the file bounds") — they need re-downloading; only the
+  Qwen models load. (3) Avalon streams llama-cli console output as content —
+  banner + echoed prompt for long prompts, `[ Prompt: … t/s | Generation: … ]`
+  and `Exiting...` after every reply. `OpenAIReasoner` now sniffs local streams
+  for the banner and holds back a 96-char tail to cut the trailer (it would
+  otherwise reach TTS). `/meeting/notes` also accepts **bold**/bullet structure,
+  not only `##` — Qwen3.5-2B uses bold section titles.
+- Aha (2026-10-05): Retranscribe said "No speech was found" for a 6-min
+  recording full of (Vietnamese) speech. The FunASR bridge died mid-preload
+  under swap pressure on Oct 3, and `FunasrStreamingStt` latched
+  `loadFailed = true` forever, so every `/stt/clip` returned 503 "funasr-stt
+  not available" until a server restart — that also explains the empty live
+  transcript of the same meeting. The Mac client swallowed the 503s as "no
+  text" and reported silence. Now: failed loads retry after a 15s cooldown
+  (killing the half-loaded bridge), clip feed/inference errors throw instead
+  of returning `''`, and Retranscribe stops after 3 straight failures with
+  "Transcription failed — … (server 503: …)". To check STT directly, POST
+  raw Float32 16 kHz PCM to `/stt/clip`.
+- `OASIS_MEETING_NOTES_MODEL` overrides the model for `/meeting/notes`; use a
+  small model so notes still generate when Avalon refuses the main model with
+  `resource_pressure` (see memory-pressure notes).

@@ -77,6 +77,16 @@ struct GeneralTab: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
+            Section("Meetings") {
+                Toggle("Record call audio (other participants)", isOn: $state.meetingCaptureSystemAudio)
+                Text(SystemAudioCapture.isSupported
+                     ? "Captures what your Mac plays, so people on Zoom, Meet, or Teams are transcribed even with headphones on. macOS asks once for System Audio Recording permission."
+                     : "Needs macOS 14.2 or later. Without it only your microphone is recorded.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Toggle("Offer to record when a call starts", isOn: $state.meetingAutoDetect)
+                Text("Shows the \"Recording a meeting?\" prompt when Zoom, Teams, a browser, or another call app starts using the microphone.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Section("Focus") {
                 Toggle("Pause other media while listening", isOn: $state.pauseOtherMedia)
                 Text("Pauses YouTube, Spotify, Apple Music, and any app that responds to the system Play/Pause key when you start dictating. Auto-resumes when the pill returns to idle.")

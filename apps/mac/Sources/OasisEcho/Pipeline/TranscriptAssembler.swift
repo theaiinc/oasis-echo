@@ -155,11 +155,24 @@ struct TranscriptAssembler {
         return nextLeadKeys.contains(previous) ? start - 1 : start
     }
 
+    // Overlap only ever rewrites the unstable tail of a hypothesis (in
+    // practice a handful of words - the acceptance thresholds below
+    // already require several matching tokens), so scanning start
+    // positions far behind the end of a long-running dictation buys
+    // nothing but cost: total work here is ~O(overlapWindow^4) per call
+    // (window start positions x window next-counts x an O(window^2)
+    // lcsLength each), so the window has to stay small. Without any cap
+    // the outer scan over every possible start makes bestOverlap cost
+    // grow with total transcript length, pegging the main thread for the
+    // rest of a long capture.
+    private static let overlapWindow = 20
+
     private static func bestOverlap(existingTokens: [Token], nextTokens: [Token]) -> Overlap? {
         guard !existingTokens.isEmpty, !nextTokens.isEmpty else { return nil }
 
         var best: Overlap?
-        for start in existingTokens.indices {
+        let windowStart = max(0, existingTokens.count - overlapWindow)
+        for start in windowStart..<existingTokens.count {
             let existingTail = Array(existingTokens[start...].flatMap(\.keys))
             guard !existingTail.isEmpty else { continue }
 

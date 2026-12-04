@@ -548,6 +548,7 @@ async function main(): Promise<void> {
           ['OPENAI_MODEL', cfg.model],
           ['OASIS_MEDIUM_REASONER_MODEL', cfg.mediumReasonerModel],
           ['OASIS_STT_CORRECT_MODEL', cfg.sttCorrectModel],
+          ['OASIS_MEETING_NOTES_MODEL', cfg.meetingNotesModel],
           ['OASIS_ROUTER_MODEL', cfg.routerModel],
           ['OASIS_ARCH_MODEL', cfg.archModel],
         ];
@@ -819,6 +820,39 @@ async function main(): Promise<void> {
     hub.broadcast('stt.final', { turnId, text: text.trim(), atMs: Date.now() });
   }
 
+  // Single process-wide STT instance (Whisper or FunASR). Creating a fresh
+  // StreamingStt per WebSocket connection spawns an independent
+  // ONNX Runtime session (Whisper) or Python process (FunASR); when two
+  // clients connect (the web app and the Mac native app, or a reconnect
+  // racing an old connection) the simultaneous initializations would
+  // SIGABRT the whole process (Whisper) or waste memory (FunASR).
+  // The wrapper's own `reset()` is called on every `start` message so
+  // sharing it between sequential callers is safe.
+  let sharedStt: WhisperStreamingStt | FunasrStreamingStt | null = null;
+  async function ensureSharedStt(): Promise<WhisperStreamingStt | FunasrStreamingStt> {
+    if (!sharedStt) {
+      // Wait for Kokoro to finish warming before preloading Whisper
+      // to avoid racing two ONNX Runtime sessions (which causes SIGABRT).
+      if (cfg.ttsBackend === 'kokoro') {
+        await kokoroWarmed;
+      }
+      // Re-check after the await: on a server restart the Mac app, R1
+      // bridge and web UI all reconnect to /audio at once, and every one
+      // of them was parked on kokoroWarmed — without this each created its
+      // own instance (three FunASR Python processes loading models at once).
+      if (!sharedStt) {
+        sharedStt =
+          cfg.sttBackend === 'funasr'
+            ? new FunasrStreamingStt({ logger })
+            : new WhisperStreamingStt({ logger });
+        sharedStt.preload().catch((err) => {
+          logger.warn('stt preload failed, transcriptions disabled', { error: String(err) });
+        });
+      }
+    }
+    return sharedStt;
+  }
+
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
     const reqStart = Date.now();
@@ -912,7 +946,7 @@ async function main(): Promise<void> {
     // The owner's voice: GET status, POST /owner-voice/enroll adds the last utterance heard on
     // /audio (the caller knows it was the owner), DELETE forgets it. Kept on this machine only.
     if (url.pathname === '/owner-voice' || url.pathname === '/owner-voice/enroll') {
-      const stt = sharedStt; // created with the first /audio connection
+      const stt = cfg.sttBackend === 'funasr' ? await ensureSharedStt() : null;
       if (!(stt instanceof FunasrStreamingStt)) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'owner voice needs the funasr speech backend' }));
@@ -1549,6 +1583,42 @@ async function main(): Promise<void> {
       return;
     }
 
+    // Meeting segments: the Mac client VAD-segments each meeting channel
+    // (mic, call audio) and posts every segment here as one clip, so a
+    // meeting never holds the shared rolling /audio buffer and two
+    // channels can transcribe side by side.
+    if (req.method === 'POST' && url.pathname === '/stt/clip') {
+      const raw = await readBodyBuffer(req);
+      const usable = raw.byteLength - (raw.byteLength % 4);
+      if (usable === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'expected Float32 16 kHz mono PCM body' }));
+        return;
+      }
+      const aligned = new ArrayBuffer(usable);
+      new Uint8Array(aligned).set(raw.subarray(0, usable));
+      const started = Date.now();
+      const abort = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) abort.abort();
+      });
+      try {
+        const stt = await ensureSharedStt();
+        const text = await stt.transcribeClip(new Float32Array(aligned), abort.signal);
+        if (abort.signal.aborted) {
+          logger.warn('stt clip abandoned by client', { waitedMs: Date.now() - started });
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ text, latencyMs: Date.now() - started }));
+      } catch (err) {
+        logger.warn('stt clip failed', { error: String(err) });
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: String(err) }));
+      }
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/corrections') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
@@ -1649,7 +1719,12 @@ async function main(): Promise<void> {
       let notes = '';
       try {
         const state = { ...pipeline.state.snapshot(), turns: [] as never[] };
-        for await (const event of reasoner.stream({ userText: prompt, state, allowTools: false })) {
+        for await (const event of reasoner.stream({
+          userText: prompt,
+          state,
+          allowTools: false,
+          ...(cfg.meetingNotesModel ? { model: cfg.meetingNotesModel } : {}),
+        })) {
           if (event.type === 'token') notes += event.text;
         }
         // A thrown error is the CLEAN failure case (handled below), but
@@ -1661,7 +1736,13 @@ async function main(): Promise<void> {
         // for markdown headings, so real output should contain at
         // least one; content with none is far more likely leaked
         // error/garbage text than a valid (if terse) summary.
-        if (!notes.includes('##')) {
+        // Small local models don't always follow the "##" format (Qwen
+        // 3.5 2B uses **bold** section titles), so accept any markdown
+        // structure, and reject what reads like a leaked error instead.
+        const hasStructure = /(^|\n)\s*(#{1,6}\s|\*\*[^*\n]+\*\*|[-*•]\s|\d+\.\s)/.test(notes);
+        const looksLikeError =
+          /^\s*(llama-cli error|llama_server|error\b|exception\b|traceback\b|\{"detail")/i.test(notes);
+        if (!hasStructure || looksLikeError) {
           logger.error('meeting notes generation returned no markdown structure', { notes: notes.slice(0, 200) });
           notes = fallbackNotes(notes.trim() || 'empty response');
         }
@@ -1781,15 +1862,6 @@ async function main(): Promise<void> {
   // destabilize the native runtime. First connection now defers to
   // after Kokoro warm completes to avoid the race entirely.
 
-  // Single process-wide STT instance (Whisper or FunASR). Creating a fresh
-  // StreamingStt per WebSocket connection spawns an independent
-  // ONNX Runtime session (Whisper) or Python process (FunASR); when two
-  // clients connect (the web app and the Mac native app, or a reconnect
-  // racing an old connection) the simultaneous initializations would
-  // SIGABRT the whole process (Whisper) or waste memory (FunASR).
-  // The wrapper's own `reset()` is called on every `start` message so
-  // sharing it between sequential callers is safe.
-  let sharedStt: WhisperStreamingStt | FunasrStreamingStt | null = null;
 
   wss.on('connection', async (ws: WebSocket, req) => {
     ws.on('error', (err) => {
@@ -1803,22 +1875,7 @@ async function main(): Promise<void> {
         /* ignore */
       }
     });
-    if (!sharedStt) {
-      // Wait for Kokoro to finish warming before preloading Whisper
-      // to avoid racing two ONNX Runtime sessions (which causes SIGABRT).
-      if (cfg.ttsBackend === 'kokoro') {
-        await kokoroWarmed;
-      }
-      if (cfg.sttBackend === 'funasr') {
-        sharedStt = new FunasrStreamingStt({ logger });
-      } else {
-        sharedStt = new WhisperStreamingStt({ logger });
-      }
-      sharedStt.preload().catch((err) => {
-        logger.warn('stt preload failed, transcriptions disabled', { error: String(err) });
-      });
-    }
-    const stt = sharedStt;
+    const stt = await ensureSharedStt();
     let sessionSpeculationId: string | null = null;
     let sessionUtteranceId: string | null = null;
     let finalizingUtteranceId: string | null = null;
@@ -2072,6 +2129,15 @@ function loadPhraseList(): string[] {
     'what time is it',
     'what is the weather',
   ];
+}
+
+function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 function readBody(req: IncomingMessage): Promise<string> {

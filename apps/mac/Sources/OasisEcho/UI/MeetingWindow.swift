@@ -112,6 +112,7 @@ private struct MeetingWindowView: View {
     private var recordingView: some View {
         VStack(alignment: .leading, spacing: 12) {
             recordingHeader
+            callAudioStatus
             Divider()
             notesEditor
             transcriptDisclosure
@@ -147,6 +148,32 @@ private struct MeetingWindowView: View {
         }
     }
 
+    @ViewBuilder
+    private var callAudioStatus: some View {
+        switch controller.callAudio {
+        case .off:
+            EmptyView()
+        case .unsupported:
+            statusLine("speaker.slash", "Mic only — capturing call audio needs macOS 14.2+.", .secondary)
+        case .listening:
+            statusLine("speaker.wave.2", "Listening to call audio. If others are talking but nothing appears as \"Others\", allow Oasis Echo under Privacy & Security › Screen & System Audio Recording.", .secondary)
+        case .heard:
+            statusLine("speaker.wave.2.fill", "Capturing you and the call.", .green)
+        case .failed(let message):
+            statusLine("exclamationmark.triangle", "Mic only — \(message)", .orange)
+        }
+    }
+
+    private func statusLine(_ icon: String, _ text: String, _ color: Color) -> some View {
+        Label {
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: icon).foregroundStyle(color)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
     private var notesEditor: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Your notes").font(.caption).foregroundStyle(.secondary)
@@ -170,15 +197,10 @@ private struct MeetingWindowView: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .frame(width: 36, alignment: .leading)
-                                Text(seg.text).font(.caption)
+                                (Text(seg.speaker + ": ").fontWeight(.semibold) + Text(seg.text))
+                                    .font(.caption)
                             }
                             .id(idx)
-                        }
-                        if !controller.liveSegment.isEmpty {
-                            HStack(alignment: .top, spacing: 6) {
-                                Text("…").font(.caption2).foregroundStyle(.secondary).frame(width: 36, alignment: .leading)
-                                Text(controller.liveSegment).font(.caption.italic()).foregroundStyle(.secondary)
-                            }.id("live")
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -214,7 +236,14 @@ private struct MeetingWindowView: View {
     private var generatingView: some View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large)
-            Text("Generating notes…").font(.headline)
+            if controller.pendingClipCount > 0 {
+                Text("Finishing transcription…").font(.headline)
+                Text("\(controller.pendingClipCount) segment(s) left to transcribe. Notes start automatically within a minute.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            } else {
+                Text("Generating notes…").font(.headline)
+            }
             Text("Asking the model to summarize \(controller.transcript.count) segments.")
                 .font(.caption).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -235,10 +264,16 @@ private struct MeetingWindowView: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(controller.generatedNotes, forType: .string)
                 } label: { Label("Copy", systemImage: "doc.on.doc") }
+                    .labelStyle(.iconOnly)
+                    .help("Copy notes")
                     .buttonStyle(.bordered).controlSize(.small)
+                retranscribeButton
+                    .labelStyle(.iconOnly)
                 Button(action: onShowHistory) {
                     Label("History", systemImage: "clock.arrow.circlepath")
                 }
+                .labelStyle(.iconOnly)
+                .help("Past meetings")
                 .buttonStyle(.bordered).controlSize(.small)
                 Button {
                     controller.reset()
@@ -259,6 +294,8 @@ private struct MeetingWindowView: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 16)
 
+            recoveryBar
+
             Divider().padding(.top, 8)
 
             ScrollView {
@@ -267,6 +304,88 @@ private struct MeetingWindowView: View {
                     .padding(16)
             }
         }
+    }
+
+    /// Recovery for meetings whose transcript or notes failed: re-transcribe
+    /// the saved audio, or just regenerate notes from the saved transcript.
+    @ViewBuilder
+    private var recoveryBar: some View {
+        let hasAudio = !controller.recoverableRecordings.isEmpty
+        let canRegenerate = !controller.transcript.isEmpty && controller.notesNeedRecovery
+        if let progress = controller.recoveryProgress {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(progress).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancel") { controller.cancelRecovery() }
+                    .buttonStyle(.borderless).controlSize(.small)
+            }
+            .padding(.horizontal, 16).padding(.top, 8)
+        } else if canRegenerate || controller.notesNeedRecovery || controller.recoveryError != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                if controller.notesNeedRecovery {
+                    Label(
+                        controller.transcript.isEmpty
+                            ? "This meeting has no transcript."
+                            : "Notes for this meeting failed to generate.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                }
+                HStack(spacing: 8) {
+                    if canRegenerate {
+                        Button {
+                            controller.regenerateNotes()
+                        } label: {
+                            Label("Regenerate notes", systemImage: "arrow.clockwise")
+                        }
+                        .help("Summarize the saved transcript again.")
+                        .modifier(ProminentIf(true))
+                    }
+                    // Also offered right here, labelled: the header copy is
+                    // an icon and easy to miss when notes have failed.
+                    if hasAudio && controller.notesNeedRecovery {
+                        Button {
+                            controller.recoverFromAudio()
+                        } label: {
+                            Label("Re-transcribe", systemImage: "waveform")
+                        }
+                        .help("Transcribe the saved recording again, then regenerate notes.")
+                        .modifier(ProminentIf(!canRegenerate))
+                    }
+                    Spacer()
+                }
+                .controlSize(.small)
+                if !hasAudio && !canRegenerate {
+                    Text("This meeting's recording wasn't kept, so there's nothing to recover it from.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let err = controller.recoveryError {
+                    Text(err).font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 16).padding(.top, 8)
+        }
+    }
+
+    /// Always offered on a finished meeting: re-transcribe the saved
+    /// recording from scratch and regenerate notes, whether or not the
+    /// original transcript worked.
+    private var retranscribeButton: some View {
+        let hasAudio = !controller.recoverableRecordings.isEmpty
+        return Button {
+            controller.recoverFromAudio()
+        } label: {
+            Label("Re-transcribe", systemImage: "waveform")
+        }
+        .buttonStyle(.bordered).controlSize(.small)
+        .disabled(!hasAudio || controller.recoveryProgress != nil)
+        .help(hasAudio
+              ? "Transcribe this meeting's saved recording again and regenerate its notes."
+              : "No recording was kept for this meeting.")
     }
 
     // MARK: - Failed
@@ -282,16 +401,25 @@ private struct MeetingWindowView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 320)
+            if let progress = controller.recoveryProgress {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(progress).font(.caption).foregroundStyle(.secondary)
+                    Button("Cancel") { controller.cancelRecovery() }
+                        .buttonStyle(.borderless).controlSize(.small)
+                }
+            } else if let err = controller.recoveryError {
+                Text(err).font(.caption).foregroundStyle(.red)
+            }
             HStack {
                 Button("Discard") { controller.reset() }
+                retranscribeButton
                 Button("Retry") {
-                    Task {
-                        // Re-attempt generation with the same data.
-                        controller.cancel()
-                        // Without a transcript there's nothing to retry —
-                        // bounce back to idle.
-                    }
+                    // Re-attempt generation with the same transcript. This
+                    // used to call cancel(), deleting the meeting.
+                    Task { await controller.retryNotes() }
                 }
+                .disabled(controller.transcript.isEmpty)
                 .buttonStyle(.borderedProminent)
             }
         }
@@ -386,5 +514,18 @@ struct MarkdownText: View {
             }
         }
         return out
+    }
+}
+
+private struct ProminentIf: ViewModifier {
+    let prominent: Bool
+    init(_ prominent: Bool) { self.prominent = prominent }
+
+    func body(content: Content) -> some View {
+        if prominent {
+            content.buttonStyle(.borderedProminent)
+        } else {
+            content.buttonStyle(.bordered)
+        }
     }
 }
