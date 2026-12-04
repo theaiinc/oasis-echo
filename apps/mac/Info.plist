@@ -27,6 +27,8 @@
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Oasis Echo needs the microphone to transcribe your voice and talk with the voice agent. Audio stays on your Mac for transcription.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Oasis Echo records your Mac's audio during meeting mode so other call participants are transcribed into your notes. Audio stays on your Mac.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Oasis Echo uses Apple Speech to transcribe your voice on-device.</string>
   <key>NSAppleEventsUsageDescription</key>

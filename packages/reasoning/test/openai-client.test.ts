@@ -329,4 +329,61 @@ describe('OpenAIReasoner', () => {
 
     expect(tokens.join('')).toBe('A clean answer after truncation.');
   });
+
+  async function streamThrough(chunks: string[]): Promise<string> {
+    const baseUrl = await startFakeOpenAI((write, end) => {
+      for (const content of chunks) {
+        write('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }));
+        write('');
+      }
+      write('data: [DONE]');
+      end();
+    });
+    const reasoner = new OpenAIReasoner({ apiKey: 'test', baseUrl, model: 'x' });
+    const tokens: string[] = [];
+    for await (const ev of reasoner.stream({ userText: 'hi', state: newDialogueState('s', 0) })) {
+      if (ev.type === 'token') tokens.push(ev.text);
+    }
+    return tokens.join('');
+  }
+
+  // Captured from Avalon (llama-cli) on 2026-09-30.
+  it('strips the llama-cli stats trailer from a local stream', async () => {
+    const text = await streamThrough([
+      '\n\n Hello',
+      ' from me.',
+      '\n\n[ Prompt: 329.4 t/s | Generation: 71.0 t/s ]',
+      '\n\n\nExiting...\n',
+    ]);
+    expect(text.trim()).toBe('Hello from me.');
+  });
+
+  it('strips the llama-cli banner and prompt echo from a local stream', async () => {
+    const text = await streamThrough([
+      'Loading model... \n\n▄▄ ▄▄\n██ ██\n',
+      'build      : b9994-14d3ba45f\n\n> system: You are a warm assistant ... (truncated)',
+      '\n\n## Summary\nShip on Friday.\n\n## Action Items\n- Release notes by Thursday.',
+      ' 973.2 t/s | Generation: 72.8 t/s ]\n\n\nExiting...\n',
+    ]);
+    expect(text).toBe('## Summary\nShip on Friday.\n\n## Action Items\n- Release notes by Thursday.');
+  });
+
+  it('streams long local replies before the end, holding back only the tail', async () => {
+    const long = 'word '.repeat(60);
+    const baseUrl = await startFakeOpenAI(async (write, end) => {
+      write('data: ' + JSON.stringify({ choices: [{ delta: { content: long } }] }));
+      write('');
+      // Keep the stream open briefly: text must arrive before the end.
+      await new Promise((r) => setTimeout(r, 50));
+      write('data: [DONE]');
+      end();
+    });
+    const reasoner = new OpenAIReasoner({ apiKey: 'test', baseUrl, model: 'x' });
+    const tokens: string[] = [];
+    for await (const ev of reasoner.stream({ userText: 'hi', state: newDialogueState('s', 0) })) {
+      if (ev.type === 'token') tokens.push(ev.text);
+    }
+    expect(tokens.length).toBeGreaterThan(1);
+    expect(tokens.join('')).toBe(long.trimEnd());
+  });
 });

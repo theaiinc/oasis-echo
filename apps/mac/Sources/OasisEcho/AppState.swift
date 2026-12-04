@@ -90,6 +90,11 @@ final class AppState: ObservableObject {
     @AppStorage("oasis.pillCustomAnchorY") var pillCustomAnchorY: Double = 0
     @AppStorage("oasis.sttEngine") var sttEngineRaw: String = STTEngineKind.serverWhisper.rawValue
     @AppStorage("oasis.pauseOtherMedia") var pauseOtherMedia: Bool = true
+    /// Meeting mode also records what the Mac plays (the other side of
+    /// the call) as a separate "Others" channel. macOS 14.2+.
+    @AppStorage("oasis.meetingCaptureSystemAudio") var meetingCaptureSystemAudio: Bool = true
+    /// Offer to record when a meeting app or browser starts using the mic.
+    @AppStorage("oasis.meetingAutoDetect") var meetingAutoDetect: Bool = true
     @AppStorage("oasis.useFnKey") var useFnKey: Bool = true
     @AppStorage("oasis.launchAtLogin") var launchAtLogin: Bool = true
     @AppStorage("oasis.autoStartServer") var autoStartServer: Bool = true

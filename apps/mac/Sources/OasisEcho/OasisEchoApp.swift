@@ -42,9 +42,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var meetingWindowController: MeetingWindowController?
     var meetingHistoryWindowController: MeetingHistoryWindowController?
     var meetingToastController: MeetingToastWindowController?
+    private let meetingDetector = MeetingDetector()
     private var settingsWindowController: NSWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Bail out before touching the mic, hotkeys, or the local API —
+        // a second instance would fight the first over all three.
+        guard SingleInstanceLock.acquire() else {
+            let holder = SingleInstanceLock.holderPID() ?? "?"
+            NSLog("OasisEcho already running (pid \(holder)); exiting duplicate instance pid \(getpid())")
+            exit(0)
+        }
         NSApp.setActivationPolicy(.accessory) // menu bar only, no Dock icon
         pillController = PillWindowController(state: state, controller: controller)
         pillController.show()
@@ -65,9 +73,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Meeting windows + toast. We construct lazily-referenced
         // controllers up front so the menu items and TurnController
         // don't have to spin up windows mid-session.
-        meetingHistoryWindowController = MeetingHistoryWindowController(state: state) { [weak self] id in
-            self?.loadMeetingFromHistory(id: id)
-        }
+        meetingHistoryWindowController = MeetingHistoryWindowController(
+            state: state,
+            controller: meetingController,
+            onSelect: { [weak self] id in self?.loadMeetingFromHistory(id: id) }
+        )
         meetingWindowController = MeetingWindowController(
             state: state,
             controller: meetingController,
@@ -82,6 +92,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onLongCaptureDetected = { [weak self] in
             self?.meetingToastController?.show()
         }
+        meetingDetector.shouldPrompt = { [weak self] in
+            guard let self else { return false }
+            switch self.meetingController.state {
+            case .recording, .generating: return false
+            case .idle, .completed, .failed: return self.state.meetingAutoDetect
+            }
+        }
+        meetingDetector.onMeetingStarted = { [weak self] app in
+            self?.meetingToastController?.show(subtitle: "\(app) is using the mic — record notes for this call?")
+        }
+        meetingDetector.start()
 
         HotkeyManager.shared.install(controller: controller, state: state)
         LaunchAtLogin.apply(state.launchAtLogin)
@@ -90,8 +111,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // A duplicate instance exits from applicationDidFinishLaunching
+        // without ever starting anything; don't let it run shutdown paths
+        // (ServerAutoLauncher.stop, meeting suspend) that act on shared state.
+        guard SingleInstanceLock.acquire() else { return }
         controller.shutdown()
-        meetingController.cancel()
+        // Never cancel() here: that deletes the meeting's recordings and
+        // draft, so quitting (or an update relaunch) mid-meeting lost it.
+        meetingController.suspend()
         ServerAutoLauncher.shared.stop()
     }
 
@@ -211,8 +238,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // — cancel that capture so the mic is free for the meeting,
         // then start the meeting and surface the window.
         controller.cancelInFlightCaptureIfAny()
-        meetingController.reset()
-        meetingController.start()
+        // An interrupted meeting's draft would be wiped by reset(); show
+        // the window (which offers Resume) instead of discarding it.
+        let hasUnfinishedDraft = meetingController.state == .idle && meetingController.hasDraft
+        if !meetingController.isRecording && !hasUnfinishedDraft {
+            meetingController.reset()
+            meetingController.start()
+        }
         meetingWindowController?.show()
     }
 

@@ -4,6 +4,8 @@ import SwiftUI
 // Lists past meetings (GET /meetings). Clicking a row loads the full
 // meeting (GET /meeting/:id) into the MeetingController and brings up
 // the MeetingWindow in completed-state to render the saved notes.
+// Recordings on disk with no saved meeting (e.g. the app quit before notes
+// were requested) are listed separately so they can be recovered.
 
 @MainActor
 final class MeetingHistoryWindowController {
@@ -11,7 +13,11 @@ final class MeetingHistoryWindowController {
     private let onSelect: (String) -> Void
     private let appState: AppState
 
-    init(state: AppState, onSelect: @escaping (String) -> Void) {
+    init(
+        state: AppState,
+        controller: MeetingController,
+        onSelect: @escaping (String) -> Void
+    ) {
         self.appState = state
         self.onSelect = onSelect
 
@@ -28,10 +34,14 @@ final class MeetingHistoryWindowController {
         panel.minSize = NSSize(width: 320, height: 240)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let view = MeetingHistoryView(state: state, onSelect: { [weak panel] id in
-            onSelect(id)
-            panel?.orderOut(nil)
-        })
+        let view = MeetingHistoryView(
+            state: state,
+            controller: controller,
+            onSelect: { [weak panel] id in
+                onSelect(id)
+                panel?.orderOut(nil)
+            }
+        )
         panel.contentView = NSHostingView(rootView: view)
         self.panel = panel
     }
@@ -44,9 +54,14 @@ final class MeetingHistoryWindowController {
 
 private struct MeetingHistoryView: View {
     @ObservedObject var state: AppState
+    @ObservedObject var controller: MeetingController
     let onSelect: (String) -> Void
 
     @State private var meetings: [MeetingListItem] = []
+    /// startedAt of recordings with no saved meeting, newest first.
+    @State private var unsavedRecordings: [Int64] = []
+    /// startedAt of saved meetings that still have audio on disk.
+    @State private var withAudio: Set<Int64> = []
     @State private var loading = true
     @State private var errorMessage: String? = nil
 
@@ -55,7 +70,17 @@ private struct MeetingHistoryView: View {
             HStack {
                 Text("Past Meetings").font(.headline)
                 Spacer()
-                Button(action: load) {
+                if !withAudio.isEmpty || !unsavedRecordings.isEmpty {
+                    Button("Re-transcribe all") {
+                        for startedAt in unsavedRecordings + meetings.map(\.startedAt).filter(withAudio.contains) {
+                            controller.enqueueRecovery(startedAt: startedAt, kind: .retranscribe)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .help("Queue every meeting that has a saved recording.")
+                }
+                Button { load() } label: {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.borderless)
@@ -73,12 +98,12 @@ private struct MeetingHistoryView: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     Text("Couldn't load meetings").font(.subheadline)
                     Text(err).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    Button("Retry", action: load).buttonStyle(.bordered)
+                    Button("Retry") { load() }.buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(20)
                 Spacer()
-            } else if meetings.isEmpty {
+            } else if meetings.isEmpty && unsavedRecordings.isEmpty {
                 Spacer()
                 VStack(spacing: 6) {
                     Image(systemName: "tray").font(.system(size: 28)).foregroundStyle(.secondary)
@@ -88,20 +113,51 @@ private struct MeetingHistoryView: View {
                 .padding(20)
                 Spacer()
             } else {
-                List(meetings) { m in
-                    Button {
-                        onSelect(m.id)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(formatDate(m.startedAt)).font(.body)
-                            Text("\(formatDuration(m.durationSec)) · \(m.id)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                List {
+                    if !unsavedRecordings.isEmpty {
+                        Section("Unsaved recordings") {
+                            ForEach(unsavedRecordings, id: \.self) { startedAt in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(formatDate(startedAt)).font(.body)
+                                        Text("Audio only — no transcript or notes")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    recoveryControl(startedAt: startedAt, label: "Recover")
+                                }
+                            }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    ForEach(meetings) { m in
+                        HStack {
+                        Button {
+                            onSelect(m.id)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(formatDate(m.startedAt)).font(.body)
+                                HStack(spacing: 6) {
+                                    Text("\(formatDuration(m.durationSec)) · \(m.id)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if withAudio.contains(m.startedAt) {
+                                        Image(systemName: "waveform")
+                                            .font(.caption2)
+                                            .foregroundStyle(.blue)
+                                            .help("Audio saved")
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if withAudio.contains(m.startedAt) || controller.recoveryJob(for: m.startedAt) != nil {
+                            recoveryControl(startedAt: m.startedAt, label: "Re-transcribe")
+                        }
+                        }
+                    }
                 }
                 .listStyle(.plain)
             }
@@ -109,10 +165,58 @@ private struct MeetingHistoryView: View {
         .frame(minWidth: 320, minHeight: 240)
         .background(Color(NSColor.windowBackgroundColor))
         .onAppear { load() }
+        // A finished job may have turned an unsaved recording into a saved
+        // meeting; refresh quietly.
+        .onChange(of: controller.recoveryJobs.filter { $0.status == .done }.count) { _ in
+            load(showSpinner: false)
+        }
     }
 
-    private func load() {
-        loading = true
+    /// Per-row queue control: a button to queue, or the job's live status.
+    @ViewBuilder
+    private func recoveryControl(startedAt: Int64, label: String) -> some View {
+        let queueButton = Button(label) {
+            controller.enqueueRecovery(startedAt: startedAt, kind: .retranscribe)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        if let job = controller.recoveryJob(for: startedAt) {
+            switch job.status {
+            case .queued, .running:
+                HStack(spacing: 4) {
+                    if case .running(let text) = job.status {
+                        ProgressView().controlSize(.mini)
+                        Text(text).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        Text("Queued").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Button {
+                        controller.cancelRecovery(startedAt: startedAt)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Cancel")
+                }
+            case .done:
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).help("Re-transcribed")
+                    queueButton
+                }
+            case .failed(let message):
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(message)
+                    queueButton
+                }
+            }
+        } else {
+            queueButton
+        }
+    }
+
+    private func load(showSpinner: Bool = true) {
+        if showSpinner { loading = true }
         errorMessage = nil
         Task {
             var lastError: Error?
@@ -122,6 +226,7 @@ private struct MeetingHistoryView: View {
                     let list = try await client.listMeetings()
                     await MainActor.run {
                         meetings = list
+                        applyRecordings(list)
                         loading = false
                     }
                     return
@@ -140,6 +245,7 @@ private struct MeetingHistoryView: View {
                             state.serverBaseURL = d.absoluteString
                         }
                         meetings = list
+                        applyRecordings(list)
                         loading = false
                     }
                     return
@@ -152,6 +258,13 @@ private struct MeetingHistoryView: View {
                 loading = false
             }
         }
+    }
+
+    private func applyRecordings(_ meetings: [MeetingListItem]) {
+        let saved = Set(meetings.map(\.startedAt))
+        let onDisk = Set(MeetingRecovery.allRecordings().keys)
+        unsavedRecordings = onDisk.subtracting(saved).sorted(by: >)
+        withAudio = onDisk.intersection(saved)
     }
 
     private func formatDate(_ ms: Int64) -> String {

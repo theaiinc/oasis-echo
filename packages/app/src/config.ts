@@ -28,6 +28,8 @@ export type RuntimeConfig = {
   mediumReasonerModel: string | undefined;
   /** Model for STT semantic correction / transcript formatting. */
   sttCorrectModel: string | undefined;
+  /** Model for /meeting/notes; unset = the main reasoner model. */
+  meetingNotesModel: string | undefined;
   /** Timeout for the STT semantic correction LLM call. */
   sttCorrectTimeoutMs: number;
   reasonerTimeoutMs: number;
@@ -100,6 +102,7 @@ export function loadConfig(): RuntimeConfig {
     routerModel: process.env['OASIS_ROUTER_MODEL'] ?? (backend === 'ollama' ? model : 'qwen3:4b'),
     mediumReasonerModel: process.env['OASIS_MEDIUM_REASONER_MODEL']?.trim() || undefined,
     sttCorrectModel: process.env['OASIS_STT_CORRECT_MODEL']?.trim() || undefined,
+    meetingNotesModel: process.env['OASIS_MEETING_NOTES_MODEL']?.trim() || undefined,
     sttCorrectTimeoutMs: Number(process.env['OASIS_STT_CORRECT_TIMEOUT_MS'] ?? 10_000),
     reasonerTimeoutMs: Number(process.env['OASIS_REASONER_TIMEOUT_MS'] ?? 120_000),
     // Arch-Router 1.5B runs on LM Studio (OpenAI-compatible API).
