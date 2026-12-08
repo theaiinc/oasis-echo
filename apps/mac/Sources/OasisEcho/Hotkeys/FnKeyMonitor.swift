@@ -25,6 +25,7 @@ final class FnKeyMonitor {
     private var localMonitor: Any?
     private var isDown = false
     private var spaceIsDown = false
+    private let releaseWatchdog = KeyReleaseWatchdog(name: "Fn", isPhysicallyDown: KeyReleaseWatchdog.fnIsDown)
     private var onDown: (@MainActor () -> Void)?
     private var onUp: (@MainActor () -> Void)?
     private var onSpacePress: (@MainActor () -> Void)?
@@ -88,6 +89,7 @@ final class FnKeyMonitor {
         localMonitor = nil
         isDown = false
         spaceIsDown = false
+        releaseWatchdog.disarm()
         onSpacePress = nil
     }
 
@@ -207,6 +209,7 @@ final class FnKeyMonitor {
         log.warning("Fn event tap disabled by \(reason, privacy: .public); re-enabling")
         if isDown {
             isDown = false
+            releaseWatchdog.disarm()
             onUp?()
             log.notice("Fn release synthesized after disabled event tap")
         }
@@ -225,10 +228,12 @@ final class FnKeyMonitor {
         if down && !isDown {
             isDown = true
             log.debug("Fn down")
+            releaseWatchdog.arm { [weak self] in self?.handle(fnDown: false) }
             onDown?()
         } else if !down && isDown {
             isDown = false
             spaceIsDown = false
+            releaseWatchdog.disarm()
             log.debug("Fn up")
             onUp?()
         }

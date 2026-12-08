@@ -38,12 +38,19 @@ cp Info.plist "$APP/Contents/Info.plist"
 "/usr/libexec/PlistBuddy" -c "Add :OasisEchoServerRepoRoot string $(pwd)" "$APP/Contents/Info.plist"
 
 # SwiftPM places processed target resources in a generated bundle next to
-# the executable. Embed that bundle in the app so Bundle.module assets are
-# available when launched from Finder/open.
-RESOURCE_BUNDLE=".build/arm64-apple-macosx/$CONFIG/OasisEcho_OasisEcho.bundle"
-if [[ -d "$RESOURCE_BUNDLE" ]]; then
-  rm -rf "$APP/Contents/Resources/OasisEcho_OasisEcho.bundle"
-  cp -R "$RESOURCE_BUNDLE" "$APP/Contents/Resources/OasisEcho_OasisEcho.bundle"
+# the executable -- one per target that has resources, which includes not
+# just this executable's own target but any dependency's too (e.g.
+# KeyboardShortcuts). Embed all of them so every target's Bundle.module
+# call resolves when launched from Finder/open, instead of hardcoding just
+# this app's own bundle and silently missing dependency ones.
+RESOURCE_BUNDLE_DIR=".build/arm64-apple-macosx/$CONFIG"
+if [[ -d "$RESOURCE_BUNDLE_DIR" ]]; then
+  for bundle in "$RESOURCE_BUNDLE_DIR"/*.bundle; do
+    [[ -d "$bundle" ]] || continue
+    name="$(basename "$bundle")"
+    rm -rf "$APP/Contents/Resources/$name"
+    cp -R "$bundle" "$APP/Contents/Resources/$name"
+  done
 fi
 
 # Generate .icns from the requested rounded Oasis Echo logo.

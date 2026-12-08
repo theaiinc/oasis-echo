@@ -2,6 +2,44 @@ import XCTest
 @testable import OasisEcho
 
 final class TranscriptAssemblerTests: XCTestCase {
+    func testLongCumulativeDictationDoesNotHang() {
+        // Regression test for a real production hang: a brainstorming-mode
+        // capture kept growing past ~30s (server STT resends the whole
+        // buffered utterance on every partial), and bestOverlap's unbounded
+        // scan over every possible start position in the existing transcript
+        // made each merge call cost more than the last, pegging the main
+        // thread for hours. Uses varied real words (not "word1"/"word2"-style
+        // placeholders, which share long prefixes and pathologically stress
+        // Swift's String comparison rather than the merge algorithm itself).
+        // Knuth multiplicative hash spreads consecutive indices apart so
+        // tokens never repeat and never share long prefixes across the
+        // whole span - i.e. ordinary non-repetitive natural-language text,
+        // as opposed to a periodic or prefix-sharing synthetic pattern that
+        // would pathologically stress raw substring/array-equality scans
+        // unrelated to the merge algorithm itself.
+        func word(_ i: Int) -> String {
+            String(UInt32(truncatingIfNeeded: i &* 2_654_435_761) % 999_999, radix: 36)
+        }
+        func sentence(_ count: Int, reword: Bool) -> String {
+            var tokens = (0..<count).map(word)
+            if reword, let last = tokens.indices.last {
+                tokens[last] += "ish"
+            }
+            return tokens.joined(separator: " ")
+        }
+
+        var assembler = TranscriptAssembler()
+        assembler.cumulativeHypotheses = true
+
+        let start = Date()
+        for count in stride(from: 20, through: 800, by: 20) {
+            assembler.ingestPartial(sentence(count, reword: true))
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 3.0, "long dictation merge took \(elapsed)s - regressed to unbounded blowup")
+    }
+
+
     func testRollingBufferRewritesFuzzyOverlappingHypotheses() {
         var assembler = TranscriptAssembler()
 

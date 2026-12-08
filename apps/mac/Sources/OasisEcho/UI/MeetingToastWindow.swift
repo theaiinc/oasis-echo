@@ -49,7 +49,8 @@ final class MeetingToastWindowController {
 
     /// Show the toast in the top-right of the focused screen and start the
     /// visible eight-second countdown.
-    func show() {
+    func show(subtitle: String = "Switch to meeting mode to capture full notes.") {
+        countdownModel.subtitle = subtitle
         countdownModel.start()
 
         let screen = NSScreen.main ?? NSScreen.screens.first
@@ -79,6 +80,7 @@ final class MeetingToastWindowController {
 @MainActor
 private final class CountdownModel: ObservableObject {
     @Published var value = 8
+    @Published var subtitle = ""
     private var timer: Timer?
 
     func start() {
@@ -122,7 +124,7 @@ private struct MeetingToastView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Recording a meeting?")
                     .font(.subheadline.weight(.semibold))
-                Text("Switch to meeting mode to capture full notes.")
+                Text(countdown.subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

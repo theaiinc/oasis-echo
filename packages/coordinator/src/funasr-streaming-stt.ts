@@ -27,6 +27,8 @@ export type FunasrStreamingSttOpts = {
 };
 
 const SAMPLE_RATE = 16000;
+/** Cooldown before retrying a failed bridge load. */
+const LOAD_RETRY_MS = 15_000;
 
 /**
  * A JSON response from the Python bridge process.
@@ -43,6 +45,9 @@ type BridgeResponse =
  * One instance per active session / WebSocket connection. Not thread-
  * safe — caller serializes feed() / partial() calls.
  */
+/** An utterance against the owner's voice: a match score, or the result of enrolling it. */
+export type OwnerVoiceResult = { score?: number; references: number };
+
 export class FunasrStreamingStt {
   private readonly maxBufferSamples: number;
   private readonly partialEveryMs: number;
@@ -53,7 +58,13 @@ export class FunasrStreamingStt {
 
   private proc: ChildProcess | null = null;
   private ready = false;
-  private loadFailed = false;
+  /**
+   * When the last load failed. A failed load is retried after a cooldown
+   * rather than latched: the bridge can die mid-preload under memory
+   * pressure (SIGBUS), and a permanent flag left every later /stt/clip
+   * failing with "funasr-stt not available" until the server restarted.
+   */
+  private loadFailedAt = 0;
   private loadPromise: Promise<boolean> | null = null;
 
   // Rolling buffer + committed segments (mirrors WhisperStreamingStt).
@@ -65,6 +76,9 @@ export class FunasrStreamingStt {
   private lastPartialText = '';
   private committedSegments = '';
   private headCommitPromise: Promise<void> | null = null;
+  private inferenceChain: Promise<unknown> = Promise.resolve();
+  /** Inferences queued or running on the bridge. */
+  private inferencesPending = 0;
 
   // Subprocess communication.
   private responseQueue: Array<{
@@ -100,7 +114,9 @@ export class FunasrStreamingStt {
   /** Ensure the Python process + model are loaded. */
   preload(): Promise<boolean> {
     if (this.ready) return Promise.resolve(true);
-    if (this.loadFailed) return Promise.resolve(false);
+    if (this.loadFailedAt && Date.now() - this.loadFailedAt < LOAD_RETRY_MS) {
+      return Promise.resolve(false);
+    }
     if (!this.loadPromise) {
       this.loadPromise = this.spawnAndLoad();
     }
@@ -170,6 +186,10 @@ export class FunasrStreamingStt {
     if (this.buffer.length < this.minBufferSamples) return null;
     const now = Date.now();
     if (!force && now - this.lastPartialAt < this.partialEveryMs) return null;
+    // Partials are best-effort. When the bridge is slower than the partial
+    // loop (large buffer, memory pressure) queueing another one only grows
+    // a backlog that meeting clips and finals then wait behind.
+    if (!force && this.inferencesPending > 0) return null;
     const ok = await this.preload();
     if (!ok) return null;
     this.lastPartialAt = now;
@@ -197,7 +217,57 @@ export class FunasrStreamingStt {
     const text = await this.runInference(this.buffer, 'finalize');
     this.lastPartialText = text;
     this.lastSpeakerMatch = await this.compareCurrentSpeaker();
+    this.lastOwnerVoice = await this.ownerVoiceForUtterance();
     return this.joinCommitted(text);
+  }
+
+  // ------------------------------------------------------------------
+  // The owner's voice: a few enrolled sentences; each utterance is scored against them.
+  // ------------------------------------------------------------------
+
+  private lastOwnerVoice: OwnerVoiceResult | null = null;
+
+  /** Adds the last finalized utterance to the owner's voice; returns how many sentences it has. */
+  async enrollLastAsOwner(): Promise<{ ok: boolean; references: number }> {
+    const r = await this.sendCommand({ type: 'speaker', op: 'owner-enroll-last' });
+    return { ok: r.type === 'speaker' && r.ok === true, references: r.type === 'speaker' && typeof r.references === 'number' ? r.references : 0 };
+  }
+
+  async ownerVoiceStatus(): Promise<{ references: number }> {
+    const r = await this.sendCommand({ type: 'speaker', op: 'owner-status' }).catch(() => null);
+    return { references: r?.type === 'speaker' && typeof r.references === 'number' ? r.references : 0 };
+  }
+
+  async clearOwnerVoice(): Promise<void> {
+    await this.sendCommand({ type: 'speaker', op: 'owner-clear' });
+  }
+
+  /** The last finalized utterance against the owner's voice. */
+  getLastOwnerVoice(): OwnerVoiceResult | null {
+    return this.lastOwnerVoice;
+  }
+
+  private async ownerVoiceForUtterance(): Promise<OwnerVoiceResult | null> {
+    try {
+      const r = await this.sendCommand({ type: 'speaker', op: 'owner-compare' });
+      if (r.type !== 'speaker') return null;
+      const references = typeof r.references === 'number' ? r.references : 0;
+      return r.ok === true && typeof r.score === 'number' ? { score: r.score, references } : { references };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Transcribe a standalone clip (Float32, 16 kHz mono) without touching
+   * the rolling buffer, so meeting segments can share the bridge with a
+   * live /audio session.
+   */
+  async transcribeClip(samples: Float32Array, signal?: AbortSignal): Promise<string> {
+    if (samples.length < SAMPLE_RATE * 0.3) return '';
+    const ok = await this.preload();
+    if (!ok) throw new Error('funasr-stt not available');
+    return (await this.runInference(samples, 'finalize', /* clip */ true, signal)).trim();
   }
 
   /** Enroll Echo playback PCM as a recent speaker reference. */
@@ -222,6 +292,7 @@ export class FunasrStreamingStt {
 
   /** Drop the rolling buffer — start fresh for a new utterance. */
   reset(): void {
+    this.lastOwnerVoice = null;
     this.buffer = new Float32Array(0);
     this.pendingDrop = new Float32Array(0);
     this.lastPartialAt = 0;
@@ -290,10 +361,43 @@ export class FunasrStreamingStt {
    * Two messages: `feed` (replace bridge buffer) then `partial` or
    * `finalize` depending on `mode`.
    */
-  private async runInference(
+  private runInference(
     samples: Float32Array,
     mode: 'partial' | 'finalize',
+    clip = false,
+    signal?: AbortSignal,
   ): Promise<string> {
+    // `feed` + `partial`/`finalize` are two separate bridge commands over
+    // one stateful buffer. Without serialization, a partial-loop tick, a
+    // head commit, and a meeting clip can interleave their feeds and each
+    // transcribe someone else's audio.
+    this.inferencesPending += 1;
+    const run = this.inferenceChain
+      .then(() =>
+        // A clip whose HTTP client already gave up is skipped rather than
+        // run for nobody while everything behind it waits.
+        signal?.aborted ? '' : this.runInferenceUnlocked(samples, mode, clip),
+      )
+      .finally(() => {
+        this.inferencesPending -= 1;
+      });
+    this.inferenceChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async runInferenceUnlocked(
+    samples: Float32Array,
+    mode: 'partial' | 'finalize',
+    clip: boolean,
+  ): Promise<string> {
+    // Clip failures throw: an empty string would read as "no speech" to
+    // the meeting client, and the rolling buffer's last partial belongs
+    // to a different caller.
+    const fail = (stage: string, error: string): string => {
+      this.logger?.warn(`funasr ${stage} failed`, { error });
+      if (clip) throw new Error(`funasr ${stage} failed: ${error}`);
+      return this.lastPartialText;
+    };
     const b64 = Buffer.from(
       samples.buffer,
       samples.byteOffset,
@@ -305,31 +409,25 @@ export class FunasrStreamingStt {
       samples: b64,
     });
     if (!feedResp || feedResp.type === 'error') {
-      this.logger?.warn('funasr feed failed', {
-        error:
-          feedResp && feedResp.type === 'error'
-            ? String(feedResp.message)
-            : 'no response',
-      });
-      return this.lastPartialText;
+      return fail(
+        'feed',
+        feedResp && feedResp.type === 'error' ? String(feedResp.message) : 'no response',
+      );
     }
 
     const inferResp = await this.sendCommand({
       type: mode,
     });
     if (!inferResp || inferResp.type === 'error') {
-      this.logger?.warn(`funasr ${mode} failed`, {
-        error:
-          inferResp && inferResp.type === 'error'
-            ? String(inferResp.message)
-            : 'no response',
-      });
-      return this.lastPartialText;
+      return fail(
+        mode,
+        inferResp && inferResp.type === 'error' ? String(inferResp.message) : 'no response',
+      );
     }
     if (inferResp.type === 'partial' || inferResp.type === 'final') {
       return inferResp.text;
     }
-    return this.lastPartialText;
+    return fail(mode, `unexpected response ${inferResp.type}`);
   }
 
   // ------------------------------------------------------------------
@@ -342,6 +440,7 @@ export class FunasrStreamingStt {
       const resp = await this.sendCommand({ type: 'preload' });
       if (resp && resp.type === 'ready') {
         this.ready = true;
+        this.loadFailedAt = 0;
         this.logger?.info('funasr-stt ready', {
           python: this.pythonPath,
           model: 'iic/SenseVoiceSmall',
@@ -354,8 +453,18 @@ export class FunasrStreamingStt {
           : 'unexpected preload response',
       );
     } catch (err) {
-      this.loadFailed = true;
-      this.logger?.warn('funasr-stt load failed', { error: String(err) });
+      this.loadFailedAt = Date.now();
+      this.loadPromise = null;
+      // A bridge that answered preload with an error (or never answered)
+      // is in an unknown state; kill it so the retry spawns a fresh one.
+      if (this.proc) {
+        this.proc.kill();
+        this.proc = null;
+      }
+      this.logger?.warn('funasr-stt load failed', {
+        error: String(err),
+        retryInMs: LOAD_RETRY_MS,
+      });
       return false;
     }
   }
@@ -373,10 +482,24 @@ export class FunasrStreamingStt {
       this.onStdoutData(data);
     });
 
+    // If Python dies (e.g. SIGBUS under memory pressure) a write can land
+    // before 'exit' fires and fail with EPIPE. Without a listener that
+    // error is uncaught and aborts the whole server. The 'exit' handler
+    // below does the actual cleanup.
+    proc.stdin!.on('error', (err) => {
+      this.logger?.warn('funasr-stt stdin error', { error: err.message });
+    });
+
     proc.on('exit', (code, signal) => {
+      // A bridge killed after a failed load may exit after its
+      // replacement spawned; don't tear down the new one.
+      if (this.proc !== proc && this.proc !== null) return;
       this.processExited = true;
       this.proc = null;
       this.ready = false;
+      // Drop the cached (resolved) load so the next preload() respawns
+      // the bridge instead of reporting ready for a dead process.
+      this.loadPromise = null;
       // Reject any pending response promises so callers don't hang forever.
       this.drainResponseQueue(
         new Error(
@@ -390,9 +513,11 @@ export class FunasrStreamingStt {
     });
 
     proc.on('error', (err) => {
+      if (this.proc !== proc && this.proc !== null) return;
       this.processExited = true;
       this.proc = null;
       this.ready = false;
+      this.loadPromise = null;
       this.drainResponseQueue(
         new Error(`Python process error: ${err.message}`),
       );

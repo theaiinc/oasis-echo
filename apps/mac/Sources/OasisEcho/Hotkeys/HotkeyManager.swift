@@ -12,16 +12,24 @@ final class HotkeyManager {
     static let shared = HotkeyManager()
     private var installed = false
     private let fn = FnKeyMonitor()
+    // Carbon can drop the push-to-talk key-up (e.g. Secure Event Input
+    // turned on mid-capture), which left the capture open forever.
+    private let pushToTalkWatchdog = KeyReleaseWatchdog(name: "push-to-talk shortcut") {
+        guard let key = KeyboardShortcuts.getShortcut(for: .pushToTalk)?.carbonKeyCode else { return false }
+        return KeyReleaseWatchdog.keyIsDown(key)
+    }
 
     func install(controller: TurnController, state: AppState) {
         guard !installed else { return }
         installed = true
 
         // Push-to-talk: press = start capture, release = commit.
-        KeyboardShortcuts.onKeyDown(for: .pushToTalk) { [weak controller] in
+        KeyboardShortcuts.onKeyDown(for: .pushToTalk) { [weak self, weak controller] in
             controller?.startPushToTalk()
+            self?.pushToTalkWatchdog.arm { [weak controller] in controller?.endPushToTalk() }
         }
-        KeyboardShortcuts.onKeyUp(for: .pushToTalk) { [weak controller] in
+        KeyboardShortcuts.onKeyUp(for: .pushToTalk) { [weak self, weak controller] in
+            self?.pushToTalkWatchdog.disarm()
             controller?.endPushToTalk()
         }
 
